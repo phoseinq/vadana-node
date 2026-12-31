@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import aiohttp
 
 log = logging.getLogger("vadana.node")
+PROGRESS_EVERY = 2.0
 
 
 @dataclass
@@ -62,6 +63,10 @@ def _render(bundle_path: str, work: str, out: str, prog) -> str | None:
     return res
 
 
+class Dropped(Exception):
+    """The master no longer waits for this job (cancelled or given up on)."""
+
+
 async def _claim(s):
     r = await s.post("/jobs/claim")
     return await r.json() if r.status == 200 else None
@@ -76,10 +81,13 @@ async def _download(s, job_id, dst):
 
 
 async def _post_progress(s, job_id, latest):
+    """False when the master says nobody waits for the job any more."""
     try:
-        await s.post(f"/jobs/{job_id}/progress", json={"stage": latest["stage"], "pct": latest["pct"]})
+        async with s.post(f"/jobs/{job_id}/progress",
+                          json={"stage": latest["stage"], "pct": latest["pct"]}) as r:
+            return r.status != 410
     except Exception:
-        pass
+        return True
 
 
 async def _handle(s, job):
@@ -91,18 +99,31 @@ async def _handle(s, job):
         log.info("job %s: downloading bundle", job_id)
         await _download(s, job_id, bundle)
         latest = {"stage": "render", "pct": 0.0}
+        dropped = False
 
         def prog(stage, pct):
+            if dropped:                                # stops the render thread
+                raise Dropped("the master dropped the job")
             latest["stage"], latest["pct"] = stage, float(pct)
 
         rt = asyncio.create_task(asyncio.to_thread(_render, bundle, work, out, prog))
         while not rt.done():
-            await asyncio.sleep(2.0)
-            await _post_progress(s, job_id, latest)
-        await rt                                       # re-raises a render failure
+            await asyncio.sleep(PROGRESS_EVERY)
+            if not await _post_progress(s, job_id, latest):
+                dropped = True
+        res = await rt                                 # re-raises a render failure
+        if dropped:
+            raise Dropped("the master dropped the job")
+        if res is None or not os.path.exists(out):
+            raise RuntimeError("nothing to render")    # the master sends the audio instead
         log.info("job %s: posting result", job_id)
         with open(out, "rb") as f:
-            await s.post(f"/jobs/{job_id}/result", data=f)
+            async with s.post(f"/jobs/{job_id}/result", data=f) as r:
+                if r.status == 410:
+                    raise Dropped("the master dropped the job")
+                r.raise_for_status()
+    except Dropped as e:
+        log.info("job %s: %s", job_id, e)
     except Exception as e:
         log.error("job %s failed: %s", job_id, e)
         try:
@@ -118,7 +139,10 @@ def _session(cfg: NodeConfig):
         conn = aiohttp.TCPConnector(ssl=client_context(cfg.ca, cfg.cert, cfg.key))
     else:
         conn = aiohttp.TCPConnector()                  # plain http (tests only)
-    return aiohttp.ClientSession(connector=conn, base_url=cfg.master)
+    # aiohttp stops every request after 5 minutes by default, which cut off the
+    # transfer of long videos; only a silent connection is given up on
+    limit = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=120)
+    return aiohttp.ClientSession(connector=conn, base_url=cfg.master, timeout=limit)
 
 
 async def run_worker(cfg: NodeConfig, once: bool = False) -> None:

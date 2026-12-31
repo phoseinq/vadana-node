@@ -114,3 +114,62 @@ async def _body(monkeypatch):
         assert state["result"] == b"RENDERED-MP4"      # downloaded, rendered, posted the mp4
     finally:
         await runner.cleanup()
+
+
+def test_dropped_job_stops_rendering_and_posts_nothing(monkeypatch):
+    asyncio.run(_dropped_body(monkeypatch))
+
+
+async def _dropped_body(monkeypatch):
+    import time
+    seen = {"stopped": False, "result": None, "fail": None}
+    routes = web.RouteTableDef()
+
+    @routes.get("/ping")
+    async def ping(r):
+        return web.json_response({"ok": True})
+
+    @routes.post("/jobs/claim")
+    async def claim(r):
+        return web.json_response({"job_id": "j1", "rec_id": "rec1"})
+
+    @routes.get("/jobs/{id}/package")
+    async def pkg(r):
+        return web.Response(body=b"PK")
+
+    @routes.post("/jobs/{id}/progress")
+    async def prog(r):
+        return web.Response(status=410)
+
+    @routes.post("/jobs/{id}/result")
+    async def result(r):
+        seen["result"] = await r.read()
+        return web.Response(status=204)
+
+    @routes.post("/jobs/{id}/fail")
+    async def fail(r):
+        seen["fail"] = await r.json()
+        return web.Response(status=204)
+
+    def slow_render(bundle_path, work, out, prog):
+        try:
+            for i in range(200):
+                prog("render", i / 2)
+                time.sleep(0.02)
+        except worker.Dropped:
+            seen["stopped"] = True
+            raise
+        return out
+    monkeypatch.setattr(worker, "_render", slow_render)
+    monkeypatch.setattr(worker, "PROGRESS_EVERY", 0.05)
+    app = web.Application()
+    app.add_routes(routes)
+    port = _free_port()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    try:
+        await run_worker(NodeConfig(master=f"http://127.0.0.1:{port}", poll_interval=0.01), once=True)
+        assert seen == {"stopped": True, "result": None, "fail": None}
+    finally:
+        await runner.cleanup()
